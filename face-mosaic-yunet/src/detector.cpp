@@ -244,21 +244,32 @@ bool FaceDetector::init(const std::string &model_path_utf8,
 		}
 #else
 		rdir = plugin_dir();
-		/* runtimes live ONE level up in plugins/_shared-runtimes:
-		   both face-mosaic plugins host TRTX/CUDA on the same
-		   onnxruntime_cpu.dll instance. Two same-named ORT copies
-		   in different dirs = two runtime instances whose global
-		   EP registrations and teardowns corrupted each other
-		   (provider-switch crashes). The per-plugin runtimes dir
-		   stays as a fallback for older layouts. */
+		/* walk up from the plugin dir (max 4 levels) to find a
+		   sibling _shared-runtimes (release layout ships
+		   plugins\_shared-runtimes without per-plugin copies; the
+		   old fixed one-level lookup failed on clean installs =
+		   gle 126). Fall back to the legacy per-plugin runtimes
+		   dir. Both plugins resolve to ONE shared
+		   onnxruntime_cpu.dll instance (single-owner policy). */
 		if (!rdir.empty()) {
-			std::filesystem::path shared =
-				std::filesystem::path(rdir).parent_path()
-					.parent_path() /
-				L"_shared-runtimes";
-			if (std::filesystem::exists(shared / L"cpu" /
-						L"onnxruntime_cpu.dll"))
-				rdir = shared.wstring();
+			std::wstring shared;
+			{
+				namespace fs = std::filesystem;
+				fs::path p = fs::path(rdir);
+				for (int i = 0; i < 4 && !p.empty(); i++) {
+					fs::path cand = p / L"_shared-runtimes";
+					if (fs::exists(cand)) {
+						shared = cand.wstring();
+						break;
+					}
+					p = p.parent_path();
+				}
+			}
+			if (!shared.empty() &&
+			    std::filesystem::exists(
+				    std::filesystem::path(shared) / L"cpu" /
+				    L"onnxruntime_cpu.dll"))
+				rdir = shared;
 			else
 				rdir += L"\\runtimes";
 		}

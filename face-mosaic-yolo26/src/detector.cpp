@@ -142,16 +142,33 @@ static bool g_fm_verbose = false;
    「TRTX選択でハング/クラッシュ」の真犯人だった(2026-11-28 live dump:
    ワーカー=LdrpLoaderLock待ち、新スレッド=ローダロック保持でwin32u待ち)。
     attachを単発・単一スレッドで済ませると回避できる。 */
+/* walk up (max 4 levels) from the plugin dir looking for a sibling
+   _shared-runtimes (the RELEASE layout ships it next to the plugins in
+   plugins\_shared-runtimes, no per-plugin runtimes copies). The old
+   fixed "one level above the plugin" lookup only matched development
+   layouts and silently failed on clean release installs (gle 126). */
+std::wstring fm_shared_runtimes(const std::wstring &plugindir)
+{
+	namespace fs = std::filesystem;
+	fs::path p = fs::path(plugindir);
+	for (int i = 0; i < 4 && !p.empty(); i++) {
+		fs::path cand = p / L"_shared-runtimes";
+		if (fs::exists(cand))
+			return cand.wstring();
+		p = p.parent_path();
+	}
+	return std::wstring();
+}
 void fm_prelaunch_trtx_dlls()
 {
 	std::wstring rdir = plugin_dir();
 	if (rdir.empty())
 		return;
 	namespace fs = std::filesystem;
-	fs::path shared = fs::path(rdir).parent_path().parent_path() /
-			L"_shared-runtimes";
-	fs::path base = fs::exists(shared / L"trtx") ? shared :
-			fs::path(rdir) / L"runtimes";
+	fs::path shared = fs::path(fm_shared_runtimes(rdir));
+	fs::path base = (!shared.empty() && fs::exists(shared / L"trtx")) ?
+		shared :
+		fs::path(rdir) / L"runtimes";
 	fs::path tdir = base / L"trtx";
 	if (!fs::exists(tdir))
 		return;
@@ -366,21 +383,18 @@ bool FaceDetector::init(const std::string &model_path_utf8,
 		}
 #else
 		rdir = plugin_dir();
-		/* runtimes live ONE level up in plugins/_shared-runtimes:
-		   both face-mosaic plugins host TRTX/CUDA on the same
-		   onnxruntime_cpu.dll instance. Two same-named ORT copies
-		   in different dirs = two runtime instances whose global
-		   EP registrations and teardowns corrupted each other
-		   (provider-switch crashes). The per-plugin runtimes dir
-		   stays as a fallback for older layouts. */
+		/* prefer a _shared-runtimes found by walking up from the
+		   plugin dir (release layout); fall back to the legacy
+		   per-plugin runtimes dir. Both plugins must resolve to
+		   ONE shared onnxruntime_cpu.dll instance (single-owner
+		   policy, see crash saga notes). */
 		if (!rdir.empty()) {
-			std::filesystem::path shared =
-				std::filesystem::path(rdir).parent_path()
-					.parent_path() /
-				L"_shared-runtimes";
-			if (std::filesystem::exists(shared / L"cpu" /
-						L"onnxruntime_cpu.dll"))
-				rdir = shared.wstring();
+			std::wstring shared = fm_shared_runtimes(rdir);
+			if (!shared.empty() &&
+			    std::filesystem::exists(
+				    std::filesystem::path(shared) / L"cpu" /
+				    L"onnxruntime_cpu.dll"))
+				rdir = shared;
 			else
 				rdir += L"\\runtimes";
 		}
