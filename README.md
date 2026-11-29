@@ -49,8 +49,26 @@ OBS 33ではポータブル版の場合 `<OBS>\obs-studio\plugins\` 配下でも
   DirectML / CPU は正常動作します。
 - TensorRT-RTX は RTX 30系以降 + 新しいNVIDIAドライバが必要です。
 
+## 検出モデル
+
+本リポジトリにはモデルを実同梱しません。リリースページ (`Releases`) の
+`obs-face-mosaic-models-agpl-*.zip` (YOLO26 n/s/m face、AGPL-3.0、出所明記) を
+ご利用いただくか、各自で準備してください。
+
+- YuNet 顔検出 (`face_detection_yunet_2023mar.onnx`): **Apache-2.0** (OpenCV Zoo)
+- YOLO26 face 系: **AGPL-3.0** (Ultralytics フレームワーク由来、
+  https://github.com/akanametov/yolo-face 参照)。利用・再配布は AGPL-3.0 の
+  条件に従う範囲で可能です。
+
 ## ライセンス
 
-GPL-3.0-or-later (リポジトリルートの `LICENSE` 参照)。
-libobs とのリンク整合、および検出モデル(YOLO系派生)・ONNX Runtime・TensorRT 等
-各依存のライセンスについては各自でもご確認ください。
+**AGPL-3.0-or-later** (リポジトリルートの `LICENSE` 参照)。
+
+OBS 本体 (libobs) は GPL-2.0-or-later であり、「以降のバージョン」の選択肢を
+介して AGPL-3.0 と互換です (FSF ライセンス互換性マトリックス参照)。
+
+- 検出モデル (.onnx) も AGPL-3.0 派生物として同ライセンスで配布します。
+- NVIDIA 製ライブラリ (TensorRT-RTX / CUDA 等) は本ライセンスの対象外で、
+  各自が NVIDIA の SLA / EULA に従って取得するものとします
+  (https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/reference/sla.html)。
+- ONNX Runtime / DirectML は MIT、YuNet モデルは Apache-2.0 です。
