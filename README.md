@@ -52,7 +52,7 @@ OBS 33ではポータブル版の場合 `<OBS>\obs-studio\plugins\` 配下でも
 ## 検出モデル
 
 本リポジトリにはモデルを実同梱しません。リリースページ (`Releases`) の
-`obs-face-mosaic-models-agpl-*.zip` (YOLO26 n/s/m face、AGPL-3.0、出所明記) を
+`obs-face-mosaic-models-agpl-*.zip` (YOLO26 n/s/m/x face + x FP16、AGPL-3.0、出所明記) を
 ご利用いただくか、各自で準備してください。
 
 - YuNet 顔検出 (`face_detection_yunet_2023mar.onnx`): **Apache-2.0** (OpenCV Zoo)
