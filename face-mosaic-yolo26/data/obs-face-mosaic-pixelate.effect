@@ -1,0 +1,69 @@
+uniform float4x4 ViewProj;
+uniform texture2D image;
+
+/* each texel of box_tex = one rect: (x1, y1, x2, y2) in rt pixels;
+   texel (128,0).z holds box_count */
+uniform texture2D box_tex;
+uniform float  block;
+uniform float4 rt_size;
+
+sampler_state PointSampler {
+	Filter   = Point;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state LinearSampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData vert_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = vert_in.uv;
+	return vert_out;
+}
+
+float4 PSPixelate(VertData vert_in) : TARGET
+{
+	float4 col = image.Sample(LinearSampler, vert_in.uv);
+
+	float2 p = vert_in.uv * rt_size.xy;
+	int count = (int)box_tex.Load(int3(128, 0, 0)).z;
+
+	/* hit-test in a loop using Load only (no gradients), sample after */
+	float2 q = float2(0.0, 0.0);
+	bool inside = false;
+
+	for (int i = 0; i < count; i = i + 1) {
+		float4 b = box_tex.Load(int3(i, 0, 0));
+		if (p.x >= b.x && p.x < b.z && p.y >= b.y && p.y < b.w) {
+			q = floor((p - b.xy) / block) * block + b.xy +
+			    block * 0.5;
+			inside = true;
+			break;
+		}
+	}
+
+	if (inside)
+		col.rgb = image.Sample(PointSampler, q / rt_size.xy).rgb;
+
+	return col;
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSPixelate(vert_in);
+	}
+}
