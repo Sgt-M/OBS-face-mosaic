@@ -40,7 +40,8 @@ class FaceDetector {
 public:
 	/* provider: 0=CPU 1=DirectML 2=CUDA */
 	bool init(const std::string &model_path_utf8, std::string &error,
-	      int provider = 0, int cpu_threads = 4);
+		  int provider = 0, int cpu_threads = 4);
+	void set_gpu_sel(int g) { gpu_sel_ = g; } /* 0=auto 1..N=adapter+1 */
 	/* bumps when any instance switched provider: other instances must
 	   rebuild their sessions so every live session matches the api table
 	   currently selected (ORT binaries are per-provider DLLs) */
@@ -78,5 +79,6 @@ private:
 	int in_w_ = 0, in_h_ = 0;
 	bool dml_active_ = false;
 	bool cuda_active_ = false;
+	int gpu_sel_ = 0; /* 0=auto, 1..N = DXGI adapter index+1 */
 	std::vector<float> input_buf_;
 };

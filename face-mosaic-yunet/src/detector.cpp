@@ -25,6 +25,8 @@ static inline void bfree(void *p) { (void)p; }
 	#ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
+#include <dxgi1_6.h>
+#pragma comment(lib, "dxgi.lib")
 #endif
 
 
@@ -191,6 +193,42 @@ unsigned FaceDetector::runtime_generation()
 	return g_gen;
 }
 
+/* LUID of DXGI adapter #idx packed as (low | high<<32): the value the
+   DirectML EP wants in its device_id option. */
+namespace {
+struct fm_leaky_opts : Ort::SessionOptions {
+	OrtSessionOptions *raw() const { return this->p_; }
+};
+}  // namespace
+
+[[maybe_unused]]
+static bool fm_dxgi_luid(int idx, unsigned long long &out)
+{
+#ifdef _WIN32
+	IDXGIFactory1 *fac = nullptr;
+	if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+				      (void **)&fac)))
+		return false;
+	IDXGIAdapter1 *ad = nullptr;
+	bool ok = false;
+	if (SUCCEEDED(fac->EnumAdapters1((UINT)idx, &ad))) {
+		DXGI_ADAPTER_DESC1 d{};
+		if (SUCCEEDED(ad->GetDesc1(&d))) {
+			out = ((unsigned long long)d.AdapterLuid.HighPart << 32) |
+			      (unsigned int)d.AdapterLuid.LowPart;
+			ok = true;
+		}
+		ad->Release();
+	}
+	fac->Release();
+	return ok;
+#else
+	(void)idx;
+	(void)out;
+	return false;
+#endif
+}
+
 bool FaceDetector::init(const std::string &model_path_utf8,
 			     std::string &error, int provider,
 			     int cpu_threads)
@@ -333,7 +371,7 @@ bool FaceDetector::init(const std::string &model_path_utf8,
 	}
 
 	try {
-		options = std::make_unique<Ort::SessionOptions>();
+		options = std::make_unique<fm_leaky_opts>();
 		options->SetIntraOpNumThreads(cpu_threads < 1 ? 1 :
 						     cpu_threads);
 		options->SetInterOpNumThreads(1);
@@ -423,11 +461,47 @@ bool FaceDetector::init(const std::string &model_path_utf8,
 						to_utf8(cache_dir);
 					options->AppendExecutionProvider_V2(
 						*env_, devs, topts);
-				} else
-					options->AppendExecutionProvider(
-						"DmlExecutionProvider", {});
+				} else {
+					/* Pin DirectML by DXGI adapter index: the DML EP's
+					   device_id is the EnumAdapters index (same order as
+					   our combo). Session-config keys are ignored by the
+					   DML factory; the official entry point is the
+					   OrtDmlApi SessionOptionsAppendExecutionProvider_DML. */
+					bool pinned = false;
+					if (gpu_sel_ > 0) {
+										struct fm_ort_dml_api {
+															OrtStatus *(*append)(OrtSessionOptions *,
+																																								  int32_t);
+										};
+										const void *papi = nullptr;
+										OrtStatus *st = Ort::GetApi()
+																									.GetExecutionProviderApi("DML", 1,
+																																								   &papi);
+										if (st)
+															Ort::GetApi().ReleaseStatus(st);
+										if (!st && papi) {
+															auto *dml = static_cast<const fm_ort_dml_api *>(
+																									papi);
+															st = dml->append(static_cast<fm_leaky_opts &>(*options).raw(),
+																														 gpu_sel_ - 1);
+															if (st) {
+																				fm_log("DirectML adapter #%d unavailable (%s): using default",
+																									 gpu_sel_, Ort::GetApi().GetErrorMessage(st));
+																				Ort::GetApi().ReleaseStatus(st);
+															} else {
+																				pinned = true;
+																				fm_log("DirectML pinned to adapter #%d (DXGI index)",
+																									 gpu_sel_);
+															}
+										}
+					}
+					if (!pinned)
+										options->AppendExecutionProvider(
+															"DmlExecutionProvider", {});
+
+				}
 				appended = true;
-			} catch (const Ort::Exception &e) {
+			} catch (const std::exception &e) {
 				fm_log("%s unavailable (%s), using CPU",
 				       provider == 2    ? "CUDA"
 							 : provider == 3 ? "TensorRT-RTX"

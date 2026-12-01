@@ -26,6 +26,37 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#include <dxgi1_6.h>
+#pragma comment(lib, "dxgi.lib")
+#endif
+
+/* enumerate DX12-capable adapters for the GPU picker
+   (gpu_sel: 0=auto/default, 1..N = adapter index+1) */
+static std::vector<std::wstring> fm_gpu_names()
+{
+	std::vector<std::wstring> out;
+#ifdef _WIN32
+	IDXGIFactory1 *fac = nullptr;
+	if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+				      (void **)&fac)))
+		return out;
+	for (UINT i = 0;; i++) {
+		IDXGIAdapter1 *ad = nullptr;
+		if (FAILED(fac->EnumAdapters1(i, &ad)))
+			break;
+		DXGI_ADAPTER_DESC1 d{};
+		if (SUCCEEDED(ad->GetDesc1(&d)))
+			out.push_back(d.Description);
+		ad->Release();
+	}
+	fac->Release();
+#endif
+	return out;
+}
+
 #define MAX_BOXES 129 /* 128 rects + 1 count texel */
 #define TRACK_GRACE 8
 #define TRACK_ALPHA 0.55f
@@ -41,6 +72,7 @@ struct settings {
 	int model_sel; /* 0=n 1=s 2=m 3=x 4=x-fp16 (bundled) */
 	bool sync_mode; /* detect inline on graphics thread */
 	int provider_sel; /* 0=CPU 1=DirectML 2=CUDA 3=TRTX */
+	int gpu_sel;      /* 0=auto, 1..N=DXGI adapter index+1 */
 	int cpu_threads;
 };
 
@@ -207,12 +239,15 @@ static void do_load_model(face_mosaic_data *fd, bool render_side)
 			}
 			int prov;
 			int thr;
+			int gpu;
 			{
 				std::lock_guard<std::mutex> lk(
 					fd->settings_mutex);
 				prov = fd->st.provider_sel;
 				thr = fd->st.cpu_threads;
+				gpu = fd->st.gpu_sel;
 			}
+			fd->det.set_gpu_sel(gpu);
 			bool ok = false;
 			if (!path.empty()) {
 				int prov_eff = (prov == 3 && fd->trtx_failed) ? 1
@@ -378,6 +413,7 @@ static void load_settings_into(face_mosaic_data *fd, obs_data_t *s)
 	fd->st.sync_mode = obs_data_get_bool(s, "sync_mode");
 	fd->st.provider_sel = std::min(3, std::max(0,
 				(int)obs_data_get_int(s, "provider_sel")));
+	fd->st.gpu_sel = std::max(0, (int)obs_data_get_int(s, "gpu_sel"));
 	fd->st.cpu_threads = std::min(16, std::max(1,
 				(int)obs_data_get_int(s, "cpu_threads")));
 	fm_log("settings: sync_mode=%d", (int)fd->st.sync_mode);
@@ -922,28 +958,30 @@ static void face_mosaic_update(void *data, obs_data_t *settings)
 {
 	face_mosaic_data *fd = (face_mosaic_data *)data;
 	std::string prev;
-	int prev_sel, prev_prov, prev_thr;
+	int prev_sel, prev_prov, prev_thr, prev_gpu;
 	{
 		std::lock_guard<std::mutex> lk(fd->settings_mutex);
 		prev = fd->st.model_path;
 		prev_sel = fd->st.model_sel;
 		prev_prov = fd->st.provider_sel;
 		prev_thr = fd->st.cpu_threads;
+		prev_gpu = fd->st.gpu_sel;
 	}
 	load_settings_into(fd, settings);
 	std::string now;
-	int now_sel, now_prov, now_thr;
+	int now_sel, now_prov, now_thr, now_gpu;
 	{
 		std::lock_guard<std::mutex> lk(fd->settings_mutex);
 		now = fd->st.model_path;
 		now_sel = fd->st.model_sel;
 		now_prov = fd->st.provider_sel;
 		now_thr = fd->st.cpu_threads;
+		now_gpu = fd->st.gpu_sel;
 	}
 
 	bool wake = false;
 	if (now != prev || now_sel != prev_sel || now_prov != prev_prov ||
-	    now_thr != prev_thr)
+	    now_thr != prev_thr || now_gpu != prev_gpu)
 		fd->model_dirty = true, wake = true;
 	else if (!fd->det.ready())
 		fd->model_dirty = true, wake = true;
@@ -982,6 +1020,28 @@ static obs_properties_t *face_mosaic_properties(void *)
 	obs_property_list_add_int(prov, obs_module_text("ProviderCPU"), 0);
 	obs_property_list_add_int(prov, obs_module_text("ProviderDML"), 1);
 	obs_property_list_add_int(prov, obs_module_text("ProviderTRTX"), 3);
+
+	obs_property_t *gpu = obs_properties_add_list(
+		props, "gpu_sel", obs_module_text("GpuSel"),
+		OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(gpu, obs_module_text("GpuAuto"), 0);
+	{
+		int i = 0;
+		for (auto &n : fm_gpu_names()) {
+			int need = WideCharToMultiByte(
+				CP_UTF8, 0, n.c_str(), -1, nullptr, 0,
+				nullptr, nullptr);
+			if (need > 1) {
+				std::vector<char> u8(need);
+				WideCharToMultiByte(CP_UTF8, 0, n.c_str(),
+					-1, u8.data(), need, nullptr,
+					nullptr);
+				obs_property_list_add_int(gpu, u8.data(),
+						  (long long)(++i));
+			}
+		}
+	}
+
 	obs_properties_add_int_slider(props, "cpu_threads",
 				      obs_module_text("CpuThreads"), 1, 16,
 				      1);
@@ -1010,6 +1070,7 @@ static void face_mosaic_defaults(obs_data_t *s)
 	obs_data_set_default_int(s, "model_sel", 0);
 	obs_data_set_default_bool(s, "sync_mode", false);
 	obs_data_set_default_int(s, "provider_sel", 0);
+	obs_data_set_default_int(s, "gpu_sel", 0);
 	obs_data_set_default_int(s, "cpu_threads", 4);
 	obs_data_set_default_int(s, "mosaic_type", 0);
 	obs_data_set_default_int(s, "block_size", 20);
