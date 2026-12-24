@@ -103,6 +103,7 @@ struct face_mosaic_data {
 	uint32_t buf_b_linesize = 0;
 	scan_geom geom_b{};
 	std::atomic<bool> worker_busy{false};
+	uint64_t sub_count = 0; /* diagnostics: submits fired */
 
 	std::vector<track> tracks; /* worker only */
 
@@ -382,6 +383,7 @@ static void submit_scan(face_mosaic_data *fd, const scan_geom &g,
 	fd->buf_b.swap(fd->buf_a);
 	fd->work_pending = true;
 	fd->worker_busy = true;
+	fd->sub_count++;
 	fd->cv.notify_one();
 }
 
@@ -456,6 +458,60 @@ static void ensure_box_tex(face_mosaic_data *fd)
 						nullptr, GS_DYNAMIC);
 }
 
+/* 2026-12-24: obs_source_default_render() on a frameless / mid-reconnect
+   target can call through NULL inside libobs (graphics-thread c0000005 at
+   0x0 the moment the filter was first enabled on 'srtla'). Keep the scan
+   render in a helper with no C++ objects needing unwind so SEH can guard
+   it; on AV we just skip this frame's scan texture. */
+static bool mosaic_scan_render(face_mosaic_data *fd, obs_source_t *target,
+			       uint32_t w, uint32_t h, int rt_w, int rt_h,
+			       int nw, int nh, int x, int y)
+{
+	gs_texrender_reset(fd->scan_tr);
+	if (!gs_texrender_begin_with_color_space(fd->scan_tr, rt_w, rt_h,
+						 GS_CS_SRGB))
+		return false;
+
+	struct vec4 bg;
+	vec4_set(&bg, 114.f / 255.f, 114.f / 255.f, 114.f / 255.f, 1.f);
+	gs_clear(GS_CLEAR_COLOR, &bg, 0.f, 0);
+
+	gs_viewport_push();
+	gs_projection_push();
+	gs_blend_state_push();
+
+	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+	gs_set_viewport(x, y, nw, nh);
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+
+	/* 2026-12-24: only the nested render can AV (frameless target);
+	   keep the gs_*push/pop OUTSIDE the __try so the graphics state
+	   stack is always unwound — an AV between push and pop used to
+	   leak viewport/projection/blend state every frame (rapid
+	   flicker async, black screen in sync mode). */
+	bool ok = true;
+	__try {
+		obs_source_default_render(target);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		ok = false;
+		static bool logged = false;
+		if (!logged) {
+			fm_log("scan render AV guarded (target frameless?)");
+			logged = true;
+		}
+	}
+
+	gs_blend_state_pop();
+	gs_projection_pop();
+	gs_viewport_pop();
+	gs_texrender_end(fd->scan_tr);
+
+	if (ok)
+		gs_stage_texture(fd->stage,
+				 gs_texrender_get_texture(fd->scan_tr));
+	return ok;
+}
+
 static void face_mosaic_render(void *data, gs_effect_t *effect)
 {
 	face_mosaic_data *fd = (face_mosaic_data *)data;
@@ -469,13 +525,36 @@ static void face_mosaic_render(void *data, gs_effect_t *effect)
 		return;
 	}
 
-	const uint32_t w = obs_source_get_base_width(target);
-	const uint32_t h = obs_source_get_base_height(target);
+	/* 2026-12-23: hw_decode (NVDEC/texture) ffmpeg sources report
+	   base width/height == 0 (the base size is only populated for
+	   CPU-frame sources), which killed the scan gate below and meant
+	   NO detection ever ran on texture sources (display capture was
+	   fine: WGC sets the base size). Fall back to the CURRENT size —
+	   the render callback only runs after the source rendered, so it
+	   is valid here. */
+	uint32_t w = obs_source_get_base_width(target);
+	uint32_t h = obs_source_get_base_height(target);
+	if (!w || !h) {
+		w = obs_source_get_width(target);
+		h = obs_source_get_height(target);
+	}
 
 	fd->frame_no++;
 	{
 		std::lock_guard<std::mutex> lk(fd->stat_mtx);
 		fd->frame_since++;
+	}
+	if ((fd->frame_no % 600) == 0) {
+		const char *nm = fd->context
+			? obs_source_get_name(fd->context) : "?";
+		fm_log("tick TEX [%s]: frame=%llu busy=%d boxes=%d"
+		       " status=%d sub=%llu wh=%ux%u tr=%d st=%d",
+		       nm, (unsigned long long)fd->frame_no,
+		       (int)fd->worker_busy.load(),
+		       (int)fd->display_boxes.size(),
+		       fd->model_status.load(),
+		       (unsigned long long)fd->sub_count, w, h,
+		       fd->scan_tr != nullptr, fd->stage != nullptr);
 	}
 
 	uint64_t rend_t0 = os_gettime_ns();
@@ -513,39 +592,8 @@ static void face_mosaic_render(void *data, gs_effect_t *effect)
 			const enum gs_color_format fmt =
 				gs_get_format_from_space(GS_CS_SRGB);
 
-			gs_texrender_reset(fd->scan_tr);
-			if (gs_texrender_begin_with_color_space(fd->scan_tr,
-								rt_w, rt_h,
-								GS_CS_SRGB)) {
-				struct vec4 bg;
-				vec4_set(&bg, 114.f / 255.f, 114.f / 255.f,
-					 114.f / 255.f, 1.f);
-				gs_clear(GS_CLEAR_COLOR, &bg, 0.f, 0);
-
-				gs_viewport_push();
-				gs_projection_push();
-				gs_blend_state_push();
-
-				gs_ortho(0.0f, (float)w, 0.0f, (float)h,
-					 -100.0f, 100.0f);
-				gs_set_viewport(x, y, nw, nh);
-				gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-
-				/* obs_source_video_render() on a filtered
-				   source renders blank here because no effect
-				   is active (render_video -> main_render with
-				   gs_get_effect()==NULL). The default render
-				   path sets up the stock Draw effect itself. */
-				obs_source_default_render(target);
-
-				gs_blend_state_pop();
-				gs_projection_pop();
-				gs_viewport_pop();
-				gs_texrender_end(fd->scan_tr);
-
-				gs_stage_texture(fd->stage,
-						 gs_texrender_get_texture(
-							 fd->scan_tr));
+			mosaic_scan_render(fd, target, w, h, rt_w, rt_h,
+					   nw, nh, x, y);
 				scan_geom g2 = {rt_w, rt_h, (int)w,
 						(int)h, scale, (float)x,
 						(float)y};
@@ -593,7 +641,6 @@ static void face_mosaic_render(void *data, gs_effect_t *effect)
 					fd->staged_geom = g2;
 					fd->stage_pending = true;
 				}
-			}
 			(void)fmt;
 		}
 	}
@@ -756,15 +803,22 @@ static void build_scan_from_y(uint8_t *dst, uint32_t dst_linesize,
 			row[c * 4 + 3] = 255;
 		}
 	}
-	for (int r = 0; r < (int)(g.rt_h * g.scale) &&
-		     r < g.rt_h - (int)g.pad_y; r++) {
+	/* 2026-12-24 geometry fix: the copy region must be the SCALED
+	   SOURCE size (sw*scale x sh*scale = nw x nh), not the square scan
+	   target dims (rt_w/rt_h * scale). With rt_*scale a 16:9 source
+	   (e.g. 1920x1080 -> scale .333) only copied a 213x213 top-left
+	   sub-region into the 640x359 letterboxed area, squishing/ cropping
+	   the frame so faces outside that corner were missed by the NV12
+	   scan path. Bounds now match the TEX (viewport) path. */
+	for (int r = 0; r < (int)(sh * g.scale) &&
+	     r < g.rt_h - (int)g.pad_y; r++) {
 		int sy = (int)(r / g.scale);
 		if (sy >= sh)
 			break;
 		const uint8_t *srow = yplane + (size_t)sy * y_linesize;
 		uint8_t *drow = dst + (size_t)(r + (int)g.pad_y) * dst_linesize +
 				(size_t)g.pad_x * 4;
-		for (int c = 0; c < (int)(g.rt_w * g.scale); c++) {
+		for (int c = 0; c < (int)(sw * g.scale); c++) {
 			int sx = (int)(c / g.scale);
 			if (sx >= sw)
 				break;
@@ -789,8 +843,24 @@ face_mosaic_filter_video(void *data, struct obs_source_frame *frame)
 	const settings st = read_settings(fd);
 	const int status = fd->model_status.load();
 	const uint32_t w = frame->width, h = frame->height;
+	if (!w || !h) /* media-end / reconnect empty frame */
+		return frame;
 
 	fd->frame_no++;
+
+	/* 2026-12-23 heartbeat: every 600 frames (~20 s at 30 fps) log the
+	   pipeline state so the next hang/crash shows in the log whether
+	   frames were flowing and whether the worker was stuck. */
+	if ((fd->frame_no % 600) == 0) {
+		const char *nm = fd->context
+			? obs_source_get_name(fd->context) : "?";
+		fm_log("tick NV12 [%s]: frame=%llu busy=%d boxes=%d"
+		       " status=%d sub=%llu",
+		       nm, (unsigned long long)fd->frame_no,
+		       (int)fd->worker_busy.load(),
+		       (int)fd->display_boxes.size(), status,
+		       (unsigned long long)fd->sub_count);
+	}
 
 	/* schedule a scan from the Y plane */
 	if (status == 1 && (fd->frame_no % (uint64_t)st.detect_every) == 0 &&
